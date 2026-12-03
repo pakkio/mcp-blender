@@ -58,7 +58,7 @@ A 50k vertex request therefore lands as a ~25k vertex target.
 ## 6. Text-to-3D gets no server-side budget
 
 Only the image-to-3D endpoints take a polygon budget so far. Meshy text-to-3D
-goes through `/v2/text-to-3d` (preview + refine), Tripo through `text_to_model`.
+goes through Meshy API v2 `/openapi/v2/text-to-3d` (one call), Tripo through `text_to_model`.
 
 - [ ] Check whether either accepts a polycount/face limit on the current API
       version, and wire it up the same way if so.

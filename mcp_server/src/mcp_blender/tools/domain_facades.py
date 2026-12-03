@@ -361,7 +361,7 @@ def register_domain_facades(mcp: FastMCP, bridge: BlenderBridge) -> None:
             "dense/complex generated mesh), 'decimate' (plain ratio decimate, much faster, use this for quick "
             "iteration or if 'simplify' is timing out), 'remesh' (voxel remesh, destroys UVs -- avoid, "
             "generated models are textured), or 'none' (skip reduction entirely, fastest, keep the raw "
-            "generated mesh). Generated results are textured (Meshy text mode runs an automatic refine pass); "
+            "generated mesh). Generated results are textured (Meshy text-to-3D is a single textured v2 task); "
             "repeat generations of the same image or prompt are served from a local cache."
         ),
     )

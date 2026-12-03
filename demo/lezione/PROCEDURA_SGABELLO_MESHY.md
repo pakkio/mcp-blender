@@ -38,7 +38,7 @@ Procedura con l'MCP Blender di questo repository. Le texture sono già in questa
   oggetto molto leggero, 10000 per un oggetto di pregio.
 - `reduction_method`: `simplify` (consigliato, usa `simplify_geometry`), `remesh` (rifà la topologia, può
   smussare gli spigoli) oppure `none` (nessuna riduzione).
-- Meshy da testo esegue una fase di refine e produce un modello già texturizzato. Aspetta il completamento:
+- Meshy da testo (API v2) genera in un'unica chiamata un modello già texturizzato. Aspetta il completamento:
   può richiedere minuti.
 - In alternativa, dal pannello: tasto `N` → scheda MCP Bridge → AI Generate.
 

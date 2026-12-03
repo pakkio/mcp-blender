@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from pathlib import Path
 import httpx
@@ -7,8 +8,47 @@ from ..cache import find_cached_file
 from . import _image as image_util
 from .base import AssetHit, DownloadedAsset, ProviderError
 
-BASE_URL = "https://api.meshy.ai/openapi/v2/text-to-3d"
-IMAGE_BASE_URL = "https://api.meshy.ai/openapi/v1/image-to-3d"
+# Meshy API v2 (https://docs.meshy.ai/en/api/migrate-to-v2). v1 routes
+# (/openapi/v1/image-to-3d, the preview/refine "mode" flow and the per-endpoint
+# GET .../{id} reads) stop working on 2027-03-15.
+API_ROOT = "https://api.meshy.ai/openapi/v2"
+BASE_URL = f"{API_ROOT}/text-to-3d"
+IMAGE_BASE_URL = f"{API_ROOT}/image-to-3d"
+TASKS_URL = f"{API_ROOT}/tasks"
+# Required on every textured v2 generation request. meshy-7 stays available
+# as a texture model after its 3D-generation retirement (2026-12-31).
+TEXTURE_MODEL = "meshy-7"
+# Follow tasks over GET /tasks/{id}/stream (server-sent events, the full task
+# object roughly every 10 s) instead of polling; polling stays as fallback.
+STREAM_PROGRESS = True
+# Same overall budget the polling loop has (120 x 3 s).
+TASK_DEADLINE_S = 360.0
+_TERMINAL_FAILED = ("FAILED", "CANCELED", "EXPIRED")
+
+
+def _task_id(body: dict) -> str | None:
+    """v2 create returns the task object ("id"); text-to-3d also echoes the
+    id as "result" for pre-v2 clients."""
+    return body.get("id") or body.get("result")
+
+
+def _model_url(task: dict) -> str | None:
+    """v2 nests results under "output"; fall back to the v1 top-level shape."""
+    output = task.get("output") or {}
+    return (output.get("model_urls") or {}).get("glb") or (task.get("model_urls") or {}).get("glb") or task.get("model_url")
+
+
+def _error_text(resp: httpx.Response) -> str:
+    """v2 error body is {type, code, message, doc_url}; pre-auth errors are
+    still just {message}."""
+    try:
+        body = resp.json()
+    except Exception:
+        return resp.text
+    if isinstance(body, dict) and body.get("message"):
+        code = body.get("code")
+        return f"{code}: {body['message']}" if code else body["message"]
+    return resp.text
 
 
 class MeshyProvider:
@@ -43,16 +83,20 @@ class MeshyProvider:
         hits = [default_gen_hit]
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.get(BASE_URL, headers=headers, params={"pageSize": limit})
+                resp = await client.get(
+                    TASKS_URL, headers=headers, params={"type": "text-to-3d", "page_size": max(1, min(limit, 100))}
+                )
             if resp.status_code == 200:
                 body = resp.json()
-                task_list = body if isinstance(body, list) else body.get("result", [])
+                task_list = body if isinstance(body, list) else body.get("data", [])
                 if isinstance(task_list, list):
                     for task in task_list[:limit]:
                         tid = task.get("id")
                         if not tid:
                             continue
-                        p = task.get("prompt", f"Meshy Task {tid}")
+                        if task.get("status") != "SUCCEEDED":
+                            continue
+                        p = (task.get("input") or {}).get("prompt") or task.get("prompt") or f"Meshy Task {tid}"
                         if query.lower() in p.lower() or not query:
                             hits.append(
                                 AssetHit(
@@ -62,7 +106,7 @@ class MeshyProvider:
                                     asset_type="MODEL",
                                     license="Proprietary / User Generated",
                                     requires_token=True,
-                                    preview_url=task.get("thumbnail_url"),
+                                    preview_url=(task.get("output") or {}).get("thumbnail_url") or task.get("thumbnail_url"),
                                     tri_count_hint=task.get("polycount", 30000),
                                 )
                             )
@@ -71,20 +115,55 @@ class MeshyProvider:
         return hits
 
     async def _poll_task(self, client: httpx.AsyncClient, headers: dict, task_id: str) -> dict:
-        """Poll a Meshy task (preview or refine) until it reaches a terminal
-        status. Both stages use the same GET /{task_id} + status contract."""
-        task_url = f"{BASE_URL}/{task_id}"
+        """Wait for a Meshy task to reach a terminal status: stream it when
+        possible, otherwise poll. ProviderError (a failed task, a timeout)
+        is final; any other stream problem falls back to polling."""
+        if STREAM_PROGRESS:
+            try:
+                return await asyncio.wait_for(self._stream_task(client, headers, task_id), TASK_DEADLINE_S)
+            except ProviderError:
+                raise
+            except asyncio.TimeoutError:
+                raise ProviderError(f"Meshy generation timed out for task '{task_id}' (stream)")
+            except Exception:
+                pass
+        return await self._poll_task_loop(client, headers, task_id)
+
+    async def _stream_task(self, client: httpx.AsyncClient, headers: dict, task_id: str) -> dict:
+        """Read GET /tasks/{id}/stream: SSE lines 'data:{task json}'. Returns
+        the SUCCEEDED task; raises ProviderError on a failed one, and a plain
+        error if the stream ends early (the caller then polls)."""
+        url = f"{TASKS_URL}/{task_id}/stream"
+        async with client.stream("GET", url, headers={**headers, "Accept": "text/event-stream"}) as resp:
+            if resp.status_code != 200:
+                raise RuntimeError(f"stream HTTP {resp.status_code}")
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = json.loads(line[5:].strip())
+                status = data.get("status")
+                if status == "SUCCEEDED":
+                    return data
+                if status in _TERMINAL_FAILED:
+                    err = (data.get("task_error") or {}).get("message") or "Unknown error"
+                    raise ProviderError(f"Meshy generation {status}: {err}")
+        raise RuntimeError("stream closed before the task finished")
+
+    async def _poll_task_loop(self, client: httpx.AsyncClient, headers: dict, task_id: str) -> dict:
+        """Poll a Meshy task until it reaches a terminal status. v2 serves every
+        task type from the same GET /tasks/{id} route."""
+        task_url = f"{TASKS_URL}/{task_id}"
         last_status = "UNKNOWN"
         for _ in range(120):
             resp = await client.get(task_url, headers=headers)
             if resp.status_code != 200:
-                raise ProviderError(f"Meshy API task lookup failed: HTTP {resp.status_code}")
+                raise ProviderError(f"Meshy API task lookup failed: HTTP {resp.status_code} - {_error_text(resp)}")
             data = resp.json()
             last_status = data.get("status", last_status)
             if last_status == "SUCCEEDED":
                 return data
             if last_status in ("FAILED", "CANCELED", "EXPIRED"):
-                err = data.get("task_error", {}).get("message") or "Unknown error"
+                err = (data.get("task_error") or {}).get("message") or "Unknown error"
                 raise ProviderError(f"Meshy generation {last_status}: {err}")
             await asyncio.sleep(3.0)
         raise ProviderError(f"Meshy generation timed out for task '{task_id}'. Status: {last_status}")
@@ -97,20 +176,16 @@ class MeshyProvider:
         image_path: str | None = None,
         target_polycount: int | None = None,
     ) -> DownloadedAsset:
-        """texture=True (default) runs Meshy's two-stage pipeline: a fast
-        untextured 'preview' geometry pass, then a slower 'refine' pass that
-        bakes PBR textures onto it -- 'preview' alone is always plain grey
-        geometry, Meshy has no single-call textured mode. texture=False skips
-        the refine stage for a faster, untextured result.
+        """Text-to-3D uses Meshy v2's one-call flow: a single task returns
+        textured geometry (texture_model). texture=False sends
+        should_texture=false for a faster, untextured mesh.
 
-        Image-to-3D ids ('<provider>_img_<sha8>') take the /v2/image-to-3d
-        pipeline instead, which is single-stage and always textured -- there
-        is no preview/refine split on that endpoint. image_path must be the
-        local file the id was derived from (the hash alone can't recover it).
+        Image-to-3D ids ('<provider>_img_<sha8>') take /v2/image-to-3d instead.
+        image_path must be the local file the id was derived from (the hash
+        alone can't recover it).
 
-        target_polycount also reaches the preview stage here (the 'refine'
-        texturing pass keeps whatever topology preview produced): the same
-        should_remesh/target_polycount fields as image-to-3d, range 100-300k.
+        target_polycount turns on Meshy's remesher (should_remesh /
+        target_polycount, range 100-300k) on either endpoint.
         """
         if asset_id.startswith("meshy_img_"):
             if not image_path:
@@ -146,39 +221,26 @@ class MeshyProvider:
             task_id = asset_id
             if asset_id.startswith("meshy_prompt_"):
                 prompt = asset_id[len("meshy_prompt_"):].replace("_", " ")
-                preview_payload = {"mode": "preview", "prompt": prompt, "art_style": "realistic"}
+                payload: dict = {"prompt": prompt}
+                if texture:
+                    payload["texture_model"] = TEXTURE_MODEL
+                else:
+                    payload["should_texture"] = False
                 if target_polycount:
-                    preview_payload["should_remesh"] = True
-                    preview_payload["target_polycount"] = int(target_polycount)
-                create_resp = await client.post(
-                    BASE_URL,
-                    headers=headers,
-                    json=preview_payload,
-                )
-                if create_resp.status_code not in (200, 202):
-                    raise ProviderError(f"Meshy task creation failed: HTTP {create_resp.status_code} - {create_resp.text}")
-                task_id = create_resp.json().get("result")
+                    payload["should_remesh"] = True
+                    payload["target_polycount"] = int(target_polycount)
+                create_resp = await client.post(BASE_URL, headers=headers, json=payload)
+                if create_resp.status_code not in (200, 201, 202):
+                    raise ProviderError(
+                        f"Meshy task creation failed: HTTP {create_resp.status_code} - {_error_text(create_resp)}"
+                    )
+                task_id = _task_id(create_resp.json())
                 if not task_id:
                     raise ProviderError(f"No task ID returned by Meshy: {create_resp.text}")
 
             data = await self._poll_task(client, headers, task_id)
 
-            if texture:
-                refine_resp = await client.post(
-                    BASE_URL,
-                    headers=headers,
-                    json={"mode": "refine", "preview_task_id": task_id},
-                )
-                if refine_resp.status_code not in (200, 202):
-                    raise ProviderError(
-                        f"Meshy refine (texturing) task creation failed: HTTP {refine_resp.status_code} - {refine_resp.text}"
-                    )
-                refine_task_id = refine_resp.json().get("result")
-                if not refine_task_id:
-                    raise ProviderError(f"No refine task ID returned by Meshy: {refine_resp.text}")
-                data = await self._poll_task(client, headers, refine_task_id)
-
-            model_url = data.get("model_urls", {}).get("glb") or data.get("model_url")
+            model_url = _model_url(data)
             if not model_url:
                 raise ProviderError(f"Meshy task '{task_id}' succeeded but returned no downloadable model URL")
 
@@ -203,8 +265,8 @@ class MeshyProvider:
         self, asset_id: str, dest_dir: str, image_path: str, target_polycount: int | None = None
     ) -> DownloadedAsset:
         """Single-stage image-to-3D: upload the local image as a base64 data
-        URI, poll, download the GLB. Unlike text-to-3d there is no separate
-        refine pass -- the result is textured out of the box.
+        URI, poll, download the GLB. Textured via texture_model, like the
+        one-call text-to-3d flow.
 
         target_polycount turns on Meshy's own remesher. Left off, a single
         generation comes back at roughly two million triangles, which then has
@@ -229,41 +291,24 @@ class MeshyProvider:
             raise ProviderError("Meshy AI requires MESHY_API_KEY environment variable.")
 
         headers = {"Authorization": f"Bearer {token}"}
-        payload = {"image_url": image_util.to_data_uri(image_path)}
+        payload = {"image_url": image_util.to_data_uri(image_path), "texture_model": TEXTURE_MODEL}
         if target_polycount:
             payload["should_remesh"] = True
             payload["target_polycount"] = int(target_polycount)
 
         async with httpx.AsyncClient(timeout=60.0) as client:
             create_resp = await client.post(IMAGE_BASE_URL, headers=headers, json=payload)
-            if create_resp.status_code not in (200, 202):
+            if create_resp.status_code not in (200, 201, 202):
                 raise ProviderError(
-                    f"Meshy image-to-3d task creation failed: HTTP {create_resp.status_code} - {create_resp.text}"
+                    f"Meshy image-to-3d task creation failed: HTTP {create_resp.status_code} - {_error_text(create_resp)}"
                 )
-            task_id = create_resp.json().get("result")
+            task_id = _task_id(create_resp.json())
             if not task_id:
                 raise ProviderError(f"No task ID returned by Meshy: {create_resp.text}")
 
-            task_url = f"{IMAGE_BASE_URL}/{task_id}"
-            last_status = "UNKNOWN"
-            for _ in range(120):
-                resp = await client.get(task_url, headers=headers)
-                if resp.status_code != 200:
-                    raise ProviderError(f"Meshy API task lookup failed: HTTP {resp.status_code}")
-                data = resp.json()
-                last_status = data.get("status", last_status)
-                if last_status == "SUCCEEDED":
-                    break
-                if last_status in ("FAILED", "CANCELED", "EXPIRED"):
-                    err = data.get("task_error", {}).get("message") or "Unknown error"
-                    raise ProviderError(f"Meshy generation {last_status}: {err}")
-                await asyncio.sleep(3.0)
-            else:
-                raise ProviderError(
-                    f"Meshy generation timed out for task '{task_id}'. Status: {last_status}"
-                )
+            data = await self._poll_task(client, headers, task_id)
 
-            model_url = data.get("model_urls", {}).get("glb") or data.get("model_url")
+            model_url = _model_url(data)
             if not model_url:
                 raise ProviderError(f"Meshy task '{task_id}' succeeded but returned no downloadable model URL")
 

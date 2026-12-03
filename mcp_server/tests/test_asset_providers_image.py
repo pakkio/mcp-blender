@@ -63,6 +63,77 @@ def test_unsupported_extension_raises(tmp_path):
 # --- Meshy ---
 
 
+@pytest.fixture(autouse=True)
+def _meshy_poll_only(monkeypatch):
+    """Tests below fake GET polling; the stream path has its own tests."""
+    monkeypatch.setattr("mcp_blender.assets.providers.meshy.STREAM_PROGRESS", False)
+
+
+class _FakeStream:
+    def __init__(self, status_code, lines):
+        self.status_code = status_code
+        self._lines = lines
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def aiter_lines(self):
+        for line in self._lines:
+            yield line
+
+
+@pytest.mark.asyncio
+async def test_meshy_stream_returns_succeeded_task(monkeypatch):
+    import json as _json
+    monkeypatch.setattr("mcp_blender.assets.providers.meshy.STREAM_PROGRESS", True)
+    done = {"id": "t1", "status": "SUCCEEDED", "output": {"model_urls": {"glb": "https://x/m.glb"}}}
+    lines = ["event:message", 'data:{"id":"t1","status":"IN_PROGRESS","progress":40}', "",
+             "event:message", "data:" + _json.dumps(done), ""]
+    seen = {}
+
+    def fake_stream(self, method, url, headers=None):
+        seen["url"] = url
+        return _FakeStream(200, lines)
+
+    async def no_get(self, url, **kwargs):
+        raise AssertionError("must not poll when the stream works")
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", fake_stream)
+    monkeypatch.setattr(httpx.AsyncClient, "get", no_get)
+    async with httpx.AsyncClient() as client:
+        data = await MeshyProvider()._poll_task(client, {}, "t1")
+    assert seen["url"] == "https://api.meshy.ai/openapi/v2/tasks/t1/stream"
+    assert data == done
+
+
+@pytest.mark.asyncio
+async def test_meshy_stream_failed_task_raises(monkeypatch):
+    monkeypatch.setattr("mcp_blender.assets.providers.meshy.STREAM_PROGRESS", True)
+    lines = ['data:{"id":"t2","status":"FAILED","task_error":{"code":"invalid_input","message":"bad prompt"}}']
+    monkeypatch.setattr(httpx.AsyncClient, "stream", lambda self, m, u, headers=None: _FakeStream(200, lines))
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(ProviderError, match="FAILED: bad prompt"):
+            await MeshyProvider()._poll_task(client, {}, "t2")
+
+
+@pytest.mark.asyncio
+async def test_meshy_stream_error_falls_back_to_polling(monkeypatch):
+    monkeypatch.setattr("mcp_blender.assets.providers.meshy.STREAM_PROGRESS", True)
+    monkeypatch.setattr(httpx.AsyncClient, "stream", lambda self, m, u, headers=None: _FakeStream(404, []))
+
+    async def fake_get(self, url, **kwargs):
+        assert url == "https://api.meshy.ai/openapi/v2/tasks/t3"
+        return httpx.Response(200, json={"id": "t3", "status": "SUCCEEDED"}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    async with httpx.AsyncClient() as client:
+        data = await MeshyProvider()._poll_task(client, {}, "t3")
+    assert data["status"] == "SUCCEEDED"
+
+
 @pytest.mark.asyncio
 async def test_meshy_image_download_posts_data_uri_and_saves_glb(monkeypatch, tmp_path, png_file):
     monkeypatch.setenv("MESHY_API_KEY", "tok")
@@ -73,13 +144,13 @@ async def test_meshy_image_download_posts_data_uri_and_saves_glb(monkeypatch, tm
     async def fake_post(self, url, headers=None, json=None):
         posted["url"] = url
         posted["json"] = json
-        return httpx.Response(200, json={"result": "task-img-1"}, request=httpx.Request("POST", url))
+        return httpx.Response(202, json={"id": "task-img-1", "status": "PENDING", "output": None}, request=httpx.Request("POST", url))
 
     async def fake_get(self, url, **kwargs):
-        if url.endswith("/task-img-1"):
+        if url == "https://api.meshy.ai/openapi/v2/tasks/task-img-1":
             return httpx.Response(
                 200,
-                json={"status": "SUCCEEDED", "model_urls": {"glb": "https://x/model.glb"}},
+                json={"id": "task-img-1", "status": "SUCCEEDED", "output": {"model_urls": {"glb": "https://x/model.glb"}}},
                 request=httpx.Request("GET", url),
             )
         return httpx.Response(200, content=b"glTF-model-bytes", request=httpx.Request("GET", url))
@@ -89,8 +160,9 @@ async def test_meshy_image_download_posts_data_uri_and_saves_glb(monkeypatch, tm
 
     result = await MeshyProvider().download("meshy_img_abc12345", str(tmp_path), image_path=str(png_file))
 
-    assert posted["url"] == "https://api.meshy.ai/openapi/v1/image-to-3d"
+    assert posted["url"] == "https://api.meshy.ai/openapi/v2/image-to-3d"
     assert posted["json"]["image_url"].startswith("data:image/png;base64,")
+    assert posted["json"]["texture_model"] == "meshy-7"
     assert result.filepath.endswith(".glb")
     assert result.from_cache is False
     assert "image-to-3d" in result.attribution
@@ -108,13 +180,13 @@ async def test_meshy_image_download_requests_server_side_remesh(monkeypatch, tmp
 
     async def fake_post(self, url, headers=None, json=None):
         posted["json"] = json
-        return httpx.Response(200, json={"result": "task-img-2"}, request=httpx.Request("POST", url))
+        return httpx.Response(202, json={"id": "task-img-2", "status": "PENDING", "output": None}, request=httpx.Request("POST", url))
 
     async def fake_get(self, url, **kwargs):
-        if url.endswith("/task-img-2"):
+        if url == "https://api.meshy.ai/openapi/v2/tasks/task-img-2":
             return httpx.Response(
                 200,
-                json={"status": "SUCCEEDED", "model_urls": {"glb": "https://x/model.glb"}},
+                json={"id": "task-img-2", "status": "SUCCEEDED", "output": {"model_urls": {"glb": "https://x/model.glb"}}},
                 request=httpx.Request("GET", url),
             )
         return httpx.Response(200, content=b"glTF-model-bytes", request=httpx.Request("GET", url))
@@ -145,13 +217,13 @@ async def test_meshy_image_budget_is_part_of_the_cache_key(monkeypatch, tmp_path
     monkeypatch.setattr("mcp_blender.assets.providers.meshy.find_cached_file", fake_cached)
 
     async def fake_post(self, url, headers=None, json=None):
-        return httpx.Response(200, json={"result": "task-img-3"}, request=httpx.Request("POST", url))
+        return httpx.Response(202, json={"id": "task-img-3", "status": "PENDING", "output": None}, request=httpx.Request("POST", url))
 
     async def fake_get(self, url, **kwargs):
-        if url.endswith("/task-img-3"):
+        if url == "https://api.meshy.ai/openapi/v2/tasks/task-img-3":
             return httpx.Response(
                 200,
-                json={"status": "SUCCEEDED", "model_urls": {"glb": "https://x/model.glb"}},
+                json={"id": "task-img-3", "status": "SUCCEEDED", "output": {"model_urls": {"glb": "https://x/model.glb"}}},
                 request=httpx.Request("GET", url),
             )
         return httpx.Response(200, content=b"glTF", request=httpx.Request("GET", url))
@@ -171,10 +243,9 @@ async def test_meshy_image_budget_is_part_of_the_cache_key(monkeypatch, tmp_path
 
 @pytest.mark.asyncio
 async def test_meshy_text_to_3d_requests_server_side_remesh(monkeypatch, tmp_path):
-    """target_polycount also applies to text-to-3d, not just image-to-3d: the
-    preview stage sets topology via the same should_remesh/target_polycount
-    fields, and the (optional) refine pass keeps whatever topology preview
-    produced rather than remeshing again."""
+    """target_polycount also applies to text-to-3d, not just image-to-3d.
+    texture=False maps to v2's should_texture=false (no texture_model).
+    Text-to-3D create still echoes the id as "result", the pre-v2 shape."""
     monkeypatch.setenv("MESHY_API_KEY", "tok")
     monkeypatch.setattr("mcp_blender.assets.providers.meshy.find_cached_file", lambda *a, **k: None)
 
@@ -185,10 +256,10 @@ async def test_meshy_text_to_3d_requests_server_side_remesh(monkeypatch, tmp_pat
         return httpx.Response(200, json={"result": "task-txt-1"}, request=httpx.Request("POST", url))
 
     async def fake_get(self, url, **kwargs):
-        if url.endswith("/task-txt-1"):
+        if url == "https://api.meshy.ai/openapi/v2/tasks/task-txt-1":
             return httpx.Response(
                 200,
-                json={"status": "SUCCEEDED", "model_urls": {"glb": "https://x/model.glb"}},
+                json={"id": "task-txt-1", "status": "SUCCEEDED", "output": {"model_urls": {"glb": "https://x/model.glb"}}},
                 request=httpx.Request("GET", url),
             )
         return httpx.Response(200, content=b"glTF-model-bytes", request=httpx.Request("GET", url))
@@ -200,10 +271,60 @@ async def test_meshy_text_to_3d_requests_server_side_remesh(monkeypatch, tmp_pat
         "meshy_prompt_a_red_chair", str(tmp_path), texture=False, target_polycount=15000
     )
 
-    assert posted["json"]["mode"] == "preview"
+    assert "mode" not in posted["json"] and "art_style" not in posted["json"]
+    assert posted["json"]["should_texture"] is False
+    assert "texture_model" not in posted["json"]
     assert posted["json"]["should_remesh"] is True
     assert posted["json"]["target_polycount"] == 15000
     assert result.filepath.endswith(".glb")
+
+
+@pytest.mark.asyncio
+async def test_meshy_text_to_3d_textured_is_one_call(monkeypatch, tmp_path):
+    """v2 one-call flow: a single POST with texture_model, no preview/refine."""
+    monkeypatch.setenv("MESHY_API_KEY", "tok")
+    monkeypatch.setattr("mcp_blender.assets.providers.meshy.find_cached_file", lambda *a, **k: None)
+
+    posts = []
+
+    async def fake_post(self, url, headers=None, json=None):
+        posts.append((url, json))
+        return httpx.Response(202, json={"id": "task-txt-2", "status": "PENDING"}, request=httpx.Request("POST", url))
+
+    async def fake_get(self, url, **kwargs):
+        if url == "https://api.meshy.ai/openapi/v2/tasks/task-txt-2":
+            return httpx.Response(
+                200,
+                json={"id": "task-txt-2", "status": "SUCCEEDED", "output": {"model_urls": {"glb": "https://x/model.glb"}}},
+                request=httpx.Request("GET", url),
+            )
+        return httpx.Response(200, content=b"glTF-model-bytes", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+    result = await MeshyProvider().download("meshy_prompt_a_red_chair", str(tmp_path))
+
+    assert posts == [("https://api.meshy.ai/openapi/v2/text-to-3d", {"prompt": "a red chair", "texture_model": "meshy-7"})]
+    assert result.filepath.endswith(".glb")
+
+
+@pytest.mark.asyncio
+async def test_meshy_v2_error_body_is_surfaced(monkeypatch, tmp_path):
+    monkeypatch.setenv("MESHY_API_KEY", "tok")
+    monkeypatch.setattr("mcp_blender.assets.providers.meshy.find_cached_file", lambda *a, **k: None)
+
+    async def fake_post(self, url, headers=None, json=None):
+        return httpx.Response(
+            400,
+            json={"type": "invalid_input", "code": "parameter_unknown", "message": "art_style is not allowed", "doc_url": None},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    with pytest.raises(ProviderError, match="parameter_unknown: art_style is not allowed"):
+        await MeshyProvider().download("meshy_prompt_a_red_chair", str(tmp_path))
 
 
 @pytest.mark.asyncio

@@ -695,6 +695,35 @@ def _get_json(url: str, headers: dict) -> dict:
 # add up to far longer than intended (see: 10+ minute in-Blender freeze this
 # guards against when generation ran synchronously on the main thread).
 _AI_GEN_DEADLINE_S = 480.0
+
+# Meshy API v2 (https://docs.meshy.ai/en/api/migrate-to-v2): one task route for
+# every type; v1 image-to-3d, preview/refine and per-endpoint reads retire
+# 2027-03-15.
+_MESHY_API = "https://api.meshy.ai/openapi/v2"
+_MESHY_TEXT_URL = f"{_MESHY_API}/text-to-3d"
+_MESHY_IMAGE_URL = f"{_MESHY_API}/image-to-3d"
+_MESHY_TASKS_URL = f"{_MESHY_API}/tasks"
+# Required on textured v2 requests; meshy-7 stays a texture model after its
+# 3D-generation retirement.
+_MESHY_TEXTURE_MODEL = "meshy-7"
+
+
+def _meshy_task_id(body: dict) -> str | None:
+    # v2 create returns the task object ("id"); text-to-3d also echoes "result".
+    return body.get("id") or body.get("result")
+
+
+def _meshy_http_error(exc: Exception) -> str:
+    """Surface v2's {code, message} error body instead of a bare 'HTTP 400'."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body = json.loads(exc.read().decode("utf-8"))
+            msg = body.get("message")
+            if msg:
+                return f"HTTP {exc.code} {body.get('code') or ''}: {msg}".replace(" :", ":")
+        except Exception:
+            pass
+    return str(exc)
 _AI_GEN_POLL_INTERVAL_S = 3.0
 
 
@@ -723,12 +752,7 @@ def cancel_meshy_task(task_id: str, label: str) -> None:
     error to and nothing further the caller can do about it."""
     try:
         headers = _meshy_headers()
-        base_url = (
-            "https://api.meshy.ai/openapi/v2/text-to-3d"
-            if label in ("preview", "refine")
-            else "https://api.meshy.ai/openapi/v1/image-to-3d"
-        )
-        _delete_request(f"{base_url}/{task_id}", headers)
+        _delete_request(f"{_MESHY_TASKS_URL}/{task_id}", headers)
     except Exception:
         pass
 
@@ -748,35 +772,94 @@ class MeshyTimeout(ValueError):
         self.label = label
 
 
+def _meshy_status_text(label: str, data: dict) -> str:
+    status = data.get("status", "UNKNOWN")
+    progress = data.get("progress")
+    return f"Meshy ({label}): {status}" + (f" ({progress}%)" if progress is not None else "")
+
+
+def _meshy_check_terminal(data: dict, label: str) -> bool:
+    """True when SUCCEEDED; raises on a failed/cancelled/expired task."""
+    status = data.get("status")
+    if status == "SUCCEEDED":
+        return True
+    if status in ("FAILED", "CANCELED", "EXPIRED"):
+        err = (data.get("task_error") or {}).get("message") or "Unknown error"
+        raise ValueError(f"Meshy {label} {status}: {err}")
+    return False
+
+
+class _MeshyStreamEnded(Exception):
+    """The progress stream stopped before the task finished; poll instead."""
+
+
+def _stream_meshy_task(
+    base_url: str, task_id: str, headers: dict, status_cb, label: str, deadline: float, cancel_event=None
+) -> dict:
+    """Follow GET /tasks/{id}/stream (SSE: 'data:{task json}' about every 10 s).
+    Cancel and deadline are checked at each event, so cancelling takes effect
+    within ~10 s. Network trouble raises _MeshyStreamEnded so the caller can
+    fall back to polling; task failure, cancel and timeout are final."""
+    req = urllib.request.Request(
+        f"{base_url}/{task_id}/stream",
+        headers={**headers, "Accept": "text/event-stream", "User-Agent": _USER_AGENT},
+    )
+    last_status = "UNKNOWN"
+    try:
+        # timeout is per read; Meshy repeats the task every ~10 s.
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            for raw in resp:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise MeshyCancelled(f"Meshy {label} polling cancelled for task '{task_id}'")
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith("data:"):
+                    try:
+                        data = json.loads(line[5:].strip())
+                    except json.JSONDecodeError:
+                        continue
+                    last_status = data.get("status", last_status)
+                    if status_cb:
+                        status_cb(_meshy_status_text(label, data))
+                    if _meshy_check_terminal(data, label):
+                        return data
+                if time.monotonic() >= deadline:
+                    raise MeshyTimeout(base_url, task_id, label, last_status)
+    except (MeshyCancelled, MeshyTimeout, ValueError):
+        raise
+    except Exception as exc:
+        raise _MeshyStreamEnded(str(exc)) from exc
+    raise _MeshyStreamEnded("stream closed before the task finished")
+
+
 def _poll_meshy_task(
     base_url: str, task_id: str, headers: dict, status_cb, label: str, cancel_event=None
 ) -> dict:
-    """Poll a Meshy task (preview or refine share the same GET .../{id} +
-    status contract) until SUCCEEDED, bounded by its own wall-clock deadline.
+    """Wait for a Meshy task (v2: base_url is the /tasks route, shared by every
+    task type) until SUCCEEDED, bounded by its own wall-clock deadline.
 
-    cancel_event, if given, is checked once per tick (the same 3s cadence as
-    the poll itself) so a user-triggered cancel stops this loop within one
-    tick instead of running out its full multi-minute deadline for nothing
-    once the caller has already moved on."""
+    Follows the v2 progress stream first; if the stream drops, polls GET
+    /tasks/{id} for the rest of the deadline. cancel_event, if given, stops
+    the wait promptly (MeshyCancelled) instead of running out the deadline."""
+    deadline = time.monotonic() + _AI_GEN_DEADLINE_S
+    try:
+        return _stream_meshy_task(base_url, task_id, headers, status_cb, label, deadline, cancel_event)
+    except _MeshyStreamEnded:
+        pass
+
     task_url = f"{base_url}/{task_id}"
     last_status = "UNKNOWN"
-    deadline = time.monotonic() + _AI_GEN_DEADLINE_S
     while time.monotonic() < deadline:
         if cancel_event is not None and cancel_event.is_set():
             raise MeshyCancelled(f"Meshy {label} polling cancelled for task '{task_id}'")
         try:
             data = _get_json(task_url, headers)
         except Exception as exc:
-            raise ValueError(f"Meshy {label} task lookup failed: {exc}") from exc
+            raise ValueError(f"Meshy {label} task lookup failed: {_meshy_http_error(exc)}") from exc
         last_status = data.get("status", last_status)
-        progress = data.get("progress")
         if status_cb:
-            status_cb(f"Meshy ({label}): {last_status}" + (f" ({progress}%)" if progress is not None else ""))
-        if last_status == "SUCCEEDED":
+            status_cb(_meshy_status_text(label, data))
+        if _meshy_check_terminal(data, label):
             return data
-        if last_status in ("FAILED", "CANCELED", "EXPIRED"):
-            err = (data.get("task_error") or {}).get("message") or "Unknown error"
-            raise ValueError(f"Meshy {label} {last_status}: {err}")
         time.sleep(_AI_GEN_POLL_INTERVAL_S)
     raise MeshyTimeout(base_url, task_id, label, last_status)
 
@@ -794,7 +877,12 @@ def _meshy_headers() -> dict:
 
 
 def _download_meshy_result(data: dict, task_id: str, dest_dir: Path, status_cb) -> Path:
-    model_url = data.get("model_urls", {}).get("glb") or data.get("model_url")
+    output = data.get("output") or {}
+    model_url = (
+        (output.get("model_urls") or {}).get("glb")
+        or (data.get("model_urls") or {}).get("glb")
+        or data.get("model_url")
+    )
     if not model_url:
         raise ValueError(f"Meshy task '{task_id}' succeeded but returned no downloadable model URL")
     if status_cb:
@@ -808,52 +896,39 @@ def _download_meshy_result(data: dict, task_id: str, dest_dir: Path, status_cb) 
 def _generate_meshy_model(
     prompt: str, dest_dir: Path, status_cb=None, texture: bool = True, on_task=None, cancel_event=None
 ) -> tuple[Path, str]:
-    """Text-to-3D via Meshy AI: create a preview (untextured geometry) task,
-    poll it, then -- since texture=True by default -- submit and poll a
-    'refine' task against it to bake PBR textures (Meshy has no single-call
-    textured mode) before downloading the final GLB. Pure network/file I/O,
-    no bpy calls -- safe to run on a background thread; status_cb(str), if
-    given, is called on every poll tick so a caller polling from Blender's
-    main thread can show live progress without blocking on this.
+    """Text-to-3D via Meshy AI v2's one-call flow: a single task returns
+    textured geometry (texture_model), or a raw mesh with texture=False.
+    Pure network/file I/O, no bpy calls -- safe to run on a background
+    thread; status_cb(str), if given, is called on every poll tick so a
+    caller polling from Blender's main thread can show live progress.
 
-    on_task(task_id, label), if given, fires as soon as each task_id is known
-    -- before the caller has a "SUCCEEDED" result -- so it can be cancelled
-    (see cancel_meshy_task) while still in flight. cancel_event, if given, is
-    checked by the underlying poll and raises MeshyCancelled promptly instead
-    of running out the full poll deadline.
+    on_task(task_id, label), if given, fires as soon as the task_id is known
+    so it can be cancelled (see cancel_meshy_task) while still in flight.
+    cancel_event, if given, is checked by the poll and raises MeshyCancelled
+    promptly instead of running out the full poll deadline.
 
-    If a poll hits its wall-clock deadline (MeshyTimeout), the task is often
+    If the poll hits its wall-clock deadline (MeshyTimeout), the task is often
     still running server-side -- resume_meshy_model_job can pick the same
     task_id back up later instead of burning a fresh generation."""
     headers = _meshy_headers()
-    base_url = "https://api.meshy.ai/openapi/v2/text-to-3d"
     if status_cb:
         status_cb(f"Meshy: submitting prompt '{prompt}'...")
+    payload: dict = {"prompt": prompt}
+    if texture:
+        payload["texture_model"] = _MESHY_TEXTURE_MODEL
+    else:
+        payload["should_texture"] = False
     try:
-        created = _post_json(base_url, headers, {"mode": "preview", "prompt": prompt, "art_style": "realistic"})
+        created = _post_json(_MESHY_TEXT_URL, headers, payload)
     except Exception as exc:
-        raise ValueError(f"Meshy task creation failed: {exc}") from exc
-    task_id = created.get("result")
+        raise ValueError(f"Meshy task creation failed: {_meshy_http_error(exc)}") from exc
+    task_id = _meshy_task_id(created)
     if not task_id:
         raise ValueError(f"No task ID returned by Meshy: {created}")
     if on_task:
-        on_task(task_id, "preview")
+        on_task(task_id, "text-to-3d")
 
-    data = _poll_meshy_task(base_url, task_id, headers, status_cb, "preview", cancel_event=cancel_event)
-
-    if texture:
-        try:
-            refined = _post_json(base_url, headers, {"mode": "refine", "preview_task_id": task_id})
-        except Exception as exc:
-            raise ValueError(f"Meshy refine (texturing) task creation failed: {exc}") from exc
-        refine_task_id = refined.get("result")
-        if not refine_task_id:
-            raise ValueError(f"No refine task ID returned by Meshy: {refined}")
-        task_id = refine_task_id
-        if on_task:
-            on_task(task_id, "refine")
-        data = _poll_meshy_task(base_url, refine_task_id, headers, status_cb, "refine", cancel_event=cancel_event)
-
+    data = _poll_meshy_task(_MESHY_TASKS_URL, task_id, headers, status_cb, "text-to-3d", cancel_event=cancel_event)
     dest_file = _download_meshy_result(data, task_id, dest_dir, status_cb)
     return dest_file, f"Meshy AI ('{prompt}')"
 
@@ -863,28 +938,12 @@ def resume_meshy_model_job(
 ) -> tuple[Path, str]:
     """Pick a Meshy job back up after a MeshyTimeout instead of re-submitting
     (and re-billing) a whole new generation: re-poll the same task_id from
-    where it left off, then continue the pipeline (preview -> refine ->
-    download) exactly as a fresh run would."""
+    where it left off, then download. v2 tasks are single-stage, so there is
+    no follow-up step to chain (texture is kept for call compatibility)."""
     headers = _meshy_headers()
-    base_url = "https://api.meshy.ai/openapi/v2/text-to-3d"
     if on_task:
         on_task(task_id, label)
-
-    data = _poll_meshy_task(base_url, task_id, headers, status_cb, label, cancel_event=cancel_event)
-
-    if label == "preview" and texture:
-        try:
-            refined = _post_json(base_url, headers, {"mode": "refine", "preview_task_id": task_id})
-        except Exception as exc:
-            raise ValueError(f"Meshy refine (texturing) task creation failed: {exc}") from exc
-        refine_task_id = refined.get("result")
-        if not refine_task_id:
-            raise ValueError(f"No refine task ID returned by Meshy: {refined}")
-        task_id = refine_task_id
-        if on_task:
-            on_task(task_id, "refine")
-        data = _poll_meshy_task(base_url, refine_task_id, headers, status_cb, "refine", cancel_event=cancel_event)
-
+    data = _poll_meshy_task(_MESHY_TASKS_URL, task_id, headers, status_cb, label, cancel_event=cancel_event)
     dest_file = _download_meshy_result(data, task_id, dest_dir, status_cb)
     return dest_file, "Meshy AI (resumed)"
 
@@ -1051,41 +1110,30 @@ def generate_ai_model_image_job(
 def _generate_meshy_image_model(
     image_path: str, dest_dir: Path, status_cb=None, target_polycount=None, on_task=None, cancel_event=None
 ) -> tuple[Path, str]:
-    """Image-to-3D via Meshy AI (/openapi/v1/image-to-3d): single-stage,
-    always textured -- unlike text mode there is no preview/refine split.
+    """Image-to-3D via Meshy AI (/openapi/v2/image-to-3d): single-stage,
+    textured via texture_model.
 
     target_polycount enables Meshy's own remesher, which returns a model
     already near the budget instead of the ~2M-triangle raw generation."""
     headers = _meshy_headers()
-    # NB: image-to-3d is documented under /openapi/v1, not /v2/image-to-3d.
-    base_url = "https://api.meshy.ai/openapi/v1/image-to-3d"
     if status_cb:
         status_cb("Meshy: uploading image...")
-    payload = {"image_url": _encode_image_data_uri(image_path)}
+    payload = {"image_url": _encode_image_data_uri(image_path), "texture_model": _MESHY_TEXTURE_MODEL}
     if target_polycount:
         payload["should_remesh"] = True
         payload["target_polycount"] = int(target_polycount)
     try:
-        created = _post_json(base_url, headers, payload)
+        created = _post_json(_MESHY_IMAGE_URL, headers, payload)
     except Exception as exc:
-        raise ValueError(f"Meshy task creation failed: {exc}") from exc
-    task_id = created.get("result")
+        raise ValueError(f"Meshy task creation failed: {_meshy_http_error(exc)}") from exc
+    task_id = _meshy_task_id(created)
     if not task_id:
         raise ValueError(f"No task ID returned by Meshy: {created}")
     if on_task:
         on_task(task_id, "image-to-3d")
 
-    data = _poll_meshy_task(base_url, task_id, headers, status_cb, "image-to-3d", cancel_event=cancel_event)
-
-    model_url = data.get("model_urls", {}).get("glb") or data.get("model_url")
-    if not model_url:
-        raise ValueError(f"Meshy task '{task_id}' succeeded but returned no downloadable model URL")
-
-    if status_cb:
-        status_cb("Meshy: downloading generated model...")
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_file = dest_dir / "model.glb"
-    _download_url(model_url, dest_file)
+    data = _poll_meshy_task(_MESHY_TASKS_URL, task_id, headers, status_cb, "image-to-3d", cancel_event=cancel_event)
+    dest_file = _download_meshy_result(data, task_id, dest_dir, status_cb)
     budget = f", remeshed to ~{int(target_polycount):,} tris" if target_polycount else ""
     return dest_file, f"Meshy AI (image-to-3d{budget})"
 
